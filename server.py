@@ -417,6 +417,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, out)
 
 
+def rebuild_page():
+    try:
+        con = cd.init_db()
+        try:
+            cd.render(con, cd.load_kev())
+        finally:
+            con.close()
+    except Exception as e:
+        print(f"[!] could not rebuild the page at startup: {e}")
+
+
 def scheduler():
     """Runs a full update whenever the configured interval has passed since the last run started."""
     time.sleep(5)
@@ -443,7 +454,9 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
-    cd.init_db().close()  # make sure tables exist
+    cd.init_db().close()  # make sure tables exist (and migrate an older database)
+    # rebuild the page right away, so a new version of the UI is served without waiting for the next update
+    threading.Thread(target=rebuild_page, daemon=True).start()
     if os.environ.get("NO_SCHEDULER") != "1":
         threading.Thread(target=scheduler, daemon=True).start()
     print(f"Serving on http://{args.host}:{args.port}")

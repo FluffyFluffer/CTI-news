@@ -477,7 +477,7 @@ def sample():
         "1": [dash(1, "Everything"), dash(2, "Watched", watch=True), dash(3, "Vendor blogs", ["Demo · RSS", "Demo · Sitemap"]),
               dash(4, "Local feeds", ["Demo · Scrape"])],
         "2": [dash(5, "Everything"), dash(6, "Only RSS", ["Demo · RSS"])]},
-        watch={"1": ["Lazarus", "Scattered Spider", "Ivanti"], "2": ["phishing", "Mirai"]})
+        watch={"1": ["Lazarus", "Scattered Spider", "Ivanti"], "2": ["phishing", "Mirai"]}, built=now)
     render(con, {"CVE-2026-00001", "CVE-2026-00007"}, banner="Sample data: fictional headlines, sources and users, layout preview only",
            cfg=cfg, demo=True, demo_state=demo_state)
 
@@ -791,6 +791,12 @@ const curDash=()=>DASHES.find(d=>d.id===dash);
 const demoItems=d=>{const rx=mkWatch(WATCH);return EMBEDDED.filter(i=>(!d||d.all||d.sources.includes(i.source))&&(!d||!d.watch||hitsOf(i,rx).length))};
 function applyDemo(){const items=demoItems(curDash());setData(items,tagsOf(items))}
 const demoUnread=d=>group(demoItems(d).map(i=>Object.assign(i,{_hits:i._hits||[],_ek:i._ek||[]}))).filter(g=>!isRead(g)).length;
+// demo: the page may be opened long after it was built, so keep its times relative to "now"
+if(DEMO&&DEMOSTATE&&DEMOSTATE.built){const d=Math.max(0,Math.round(Date.now()/1000-DEMOSTATE.built));
+  if(d){for(const i of EMBEDDED)i.ts+=d;dataTs+=d;
+    for(const k of ["last_update","next_run"])if(CFG[k])CFG[k]+=d;
+    for(const l of CFG.log)l.ts+=d;
+    for(const s of CFG.sources)if(s.status)for(const k of ["last_attempt","last_success"])if(s.status[k])s.status[k]+=d}}
 setData(DATA,TAGS);
 if(DEMO&&DEMOSTATE){USERS=DEMOSTATE.users;me=USERS[0].id;DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];applyDemo()}
 read=new Set([...read].filter(u=>known.has(u)));
