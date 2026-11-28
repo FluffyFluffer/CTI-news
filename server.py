@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-hosted server: serves the dashboard, users and dashboards, read/Important sync, sources and schedule.
+"""Self-hosted server: serves the dashboard, users, dashboards and watchlists, read/Important sync, sources and schedule.
 
 Standard library only (plus the dependencies of cyber_dashboard.py).
 Run:  python server.py [--host 0.0.0.0] [--port 8080]
@@ -9,6 +9,8 @@ Environment:
   NO_SCHEDULER        set to 1 to disable the built-in scheduler (updates only on demand)
   SCHEDULER_TICK      seconds between scheduler checks (default 20)
   ALLOW_PRIVATE_URLS  set to 1 to let the UI add sources on private/LAN addresses
+  NVD_API_KEY         optional NVD API key: CVSS scores for more CVEs per update
+  CVE_ENRICH          set to 0 to skip EPSS / CVSS lookups
 """
 import argparse
 import ipaddress
@@ -248,13 +250,13 @@ def api_user_delete(p):
 
 def api_dash_create(p, uid):
     did = run_profiles(profiles.create_dashboard, uid, p.get("name"), bool(p.get("all")),
-                       p.get("sources", []), known_sources())
+                       p.get("sources", []), known_sources(), bool(p.get("watch")))
     return {"ok": True, "id": did}
 
 
 def api_dash_update(p, uid):
     run_profiles(profiles.update_dashboard, uid, int(p["id"]), p.get("name"), bool(p.get("all")),
-                 p.get("sources", []), known_sources())
+                 p.get("sources", []), known_sources(), bool(p.get("watch")))
     return {"ok": True}
 
 
@@ -263,9 +265,14 @@ def api_dash_delete(p, uid):
     return {"ok": True}
 
 
+def api_watch(p, uid):
+    terms = run_profiles(profiles.set_watch, uid, p.get("terms", ""))
+    return {"ok": True, "terms": terms}
+
+
 # path -> (handler, needs_user). Handlers that need a user also receive the user id.
 ROUTES = {
-    "/api/read": (api_read, True), "/api/important": (api_important, True),
+    "/api/read": (api_read, True), "/api/important": (api_important, True), "/api/watch": (api_watch, True),
     "/api/dashboards": (api_dash_create, True), "/api/dashboards/update": (api_dash_update, True),
     "/api/dashboards/delete": (api_dash_delete, True),
     "/api/users": (api_user_create, False), "/api/users/rename": (api_user_rename, False),
@@ -332,6 +339,13 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 con.close()
             self._send(200, {("read" if path == "/api/read" else "important"): urls})
+        elif path == "/api/watch":
+            uid = self._user()
+            con = db()
+            try:
+                self._send(200, {"terms": profiles.get_watch(con, uid)})
+            finally:
+                con.close()
         elif path == "/api/users":
             con = db()
             try:
@@ -343,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
             con = db()
             try:
                 dashes = profiles.list_dashboards(con, uid)
-                counts = profiles.unread_counts(con, uid, dashes)
+                counts = cd.dashboard_unread(con, uid, dashes)
             finally:
                 con.close()
             for d in dashes:
@@ -354,13 +368,15 @@ class Handler(BaseHTTPRequestHandler):
             uid = self._user() if did is not None else None
             con = db()
             try:
-                sources = None
+                sources, watch = None, None
                 if did is not None:
                     try:
-                        sources = profiles.source_filter(con, uid, did)
+                        sources, watch_only = profiles.dashboard_view(con, uid, did)
                     except profiles.NotFound as e:
                         raise ApiError(404, str(e))
-                payload = cd.items_payload(con, cd.cached_kev(), sources, uid)
+                    if watch_only:
+                        watch = profiles.get_watch(con, uid)
+                payload = cd.items_payload(con, cd.cached_kev(), sources, uid, watch)
             finally:
                 con.close()
             self._send(200, payload)

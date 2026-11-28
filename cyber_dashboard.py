@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
+import intel
 import profiles
 
 BASE = Path(__file__).resolve().parent
@@ -42,9 +43,9 @@ CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
 
 # ---------- helpers ----------
 
-def http_get(url):
+def http_get(url, headers=None):
     import requests
-    r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+    r = requests.get(url, headers=dict(headers or {}, **{"User-Agent": UA}), timeout=20)
     r.raise_for_status()
     return r
 
@@ -195,6 +196,7 @@ def init_db(path=DB):
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, source TEXT, level TEXT, message TEXT)""")
     con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
     profiles.ensure_schema(con)  # users, dashboards, per-user flags (+ migration of older databases)
+    intel.ensure_schema(con)     # CVE score cache, story clusters
     return con
 
 
@@ -224,7 +226,8 @@ def store(con, source, entries):
         cves = sorted({c.upper() for c in CVE_RE.findall(blob)})
         tags = [t for t, rx in TAGS.items() if re.search(rx, blob, re.I)]
         item_id = hashlib.sha256(e["url"].split("?")[0].encode()).hexdigest()[:16]
-        cur = con.execute("INSERT OR IGNORE INTO items VALUES (?,?,?,?,?,?,?,?)",
+        cur = con.execute("INSERT OR IGNORE INTO items(id, title, url, source, published, summary, cves, tags) "
+                          "VALUES (?,?,?,?,?,?,?,?)",
                           (item_id, title, e["url"], source, e["published"] or int(time.time()),
                            summary, ",".join(cves), ",".join(tags)))
         new += cur.rowcount
@@ -342,10 +345,32 @@ def run_update(only=None):
     kev = load_kev()
     if not kev:
         log(con, "CISA KEV", "error", "catalog unavailable - KEV flags are missing")
+    enrich(con)
+    merged = intel.update_clusters(con)
+    log(con, "stories", "info", f"{merged} items grouped with the same story from another source")
     con.commit()
     render(con, kev)
     con.close()
     return ok, failed
+
+
+def enrich(con):
+    """EPSS + CVSS for the CVEs of the last 30 days, newest first. CVE_ENRICH=0 turns it off."""
+    if os.environ.get("CVE_ENRICH", "1") == "0":
+        return
+    cves = []
+    for (csv,) in con.execute("SELECT cves FROM items WHERE cves != '' ORDER BY published DESC"):
+        cves.extend(csv.split(","))
+    if not cves:
+        return
+    try:
+        summary, errors = intel.enrich_cves(con, http_get, cves)
+    except Exception as e:
+        summary, errors = None, [f"{type(e).__name__}: {e}"]
+    if summary:
+        log(con, "CVE scores", "info", summary)
+    for err in errors:
+        log(con, "CVE scores", "error", err)
 
 
 def config_snapshot(con):
@@ -383,30 +408,43 @@ def sample():
     now = int(time.time())
     base = "https://example.com/"
     rows = [
-        ("Demo · RSS", 12, "Ransomware gang claims attack on European logistics provider",
-         "The group says it exfiltrated internal documents and set a payment deadline."),
-        ("Demo · RSS", 35, "Zero-day in enterprise VPN appliance exploited in the wild (CVE-2026-00001)",
-         "Attackers chain an authentication bypass with a command injection. Vendor patch is available."),
-        ("Demo · Sitemap", 70, "Nation-state APT targets energy sector with new backdoor",
-         "Researchers link the espionage campaign to infrastructure used in earlier operations."),
-        ("Demo · RSS", 110, "Prompt injection flaw lets attackers hijack AI coding assistants",
-         "A crafted repository file can make the assistant execute attacker-controlled commands."),
-        ("Demo · Scrape", 160, "Phishing campaign abuses trusted file-sharing links to steal credentials",
-         "Messages pass basic filters because the links point to legitimate cloud services."),
-        ("Demo · RSS", 240, "Infostealer malware spreads via fake browser update pages",
-         "The loader fetches a stealer that targets saved passwords and session cookies."),
+        ("Demo · RSS", 12, "Zero-day in Ivanti Connect Secure VPN exploited in the wild (CVE-2026-00001)",
+         "Attackers chain an authentication bypass with a command injection. A patch is available."),
+        ("Demo · Sitemap", 50, "Ivanti VPN zero-day CVE-2026-00001 under active exploitation, UNC5221 suspected",
+         "Researchers tie the intrusions to a China-nexus cluster that targeted the same product before."),
+        ("Demo · Scrape", 95, "CISA orders agencies to patch exploited Ivanti flaw (CVE-2026-00001) within three days",
+         "The vulnerability was added to the Known Exploited Vulnerabilities catalog."),
+        ("Demo · RSS", 35, "Lazarus hackers target crypto developers with fake job interviews",
+         "The North Korean group delivers malicious npm packages disguised as coding tests."),
+        ("Demo · Sitemap", 80, "Lazarus Group uses fake job offers to infect crypto developers",
+         "Victims are asked to run a coding challenge that installs a backdoor."),
+        ("Demo · RSS", 140, "Scattered Spider hits retailer with ransomware after help desk vishing",
+         "Attackers impersonated employees to reset MFA, then deployed DragonForce ransomware."),
+        ("Demo · Scrape", 200, "Phishing campaign abuses trusted file-sharing links to steal Microsoft 365 credentials",
+         "AiTM kits capture session tokens, so the links pass basic filters."),
+        ("Demo · RSS", 260, "Infostealer malware spreads via fake browser update pages",
+         "The loader fetches Lumma Stealer, which targets saved passwords and session cookies."),
         ("Demo · RSS", 400, "Patch Tuesday: actively exploited bugs fixed, including CVE-2026-00007",
-         "Administrators are urged to prioritise the elevation-of-privilege issue."),
+         "Microsoft urges administrators to prioritise the Windows elevation-of-privilege issue."),
         ("Demo · Sitemap", 600, "Data breach exposes records of 2 million customers at retail chain",
          "Leaked data includes names, emails and order history; no payment data reported."),
         ("Demo · RSS", 900, "Wyciek danych z platformy e-commerce - zalecana zmiana haseł",
          "Zespół reagowania publikuje komunikat i zalecenia dla użytkowników."),
-        ("Demo · Scrape", 1500, "New botnet targets unpatched home routers",
+        ("Demo · Scrape", 1500, "New Mirai botnet variant targets unpatched TP-Link routers",
          "Infected devices are used for DDoS and proxying malicious traffic."),
+        ("Demo · RSS", 2600, "Prompt injection flaw lets attackers hijack AI coding assistants (CVE-2026-00012)",
+         "A crafted repository file on GitHub can make the assistant execute attacker-controlled commands."),
+        ("Demo · Sitemap", 9000, "Lazarus linked to $40 million cryptocurrency exchange heist",
+         "Investigators traced the stolen funds through mixers."),
     ]
     con = init_db(":memory:")
     for i, (src, mins, title, summary) in enumerate(rows):
         store(con, src, [dict(title=title, url=f"{base}demo-{i}", summary=summary, published=now - mins * 60)])
+    con.executemany("INSERT OR REPLACE INTO cve_info(cve, epss, percentile, epss_ts, cvss, cvss_ts) VALUES (?,?,?,?,?,?)",
+                    [("CVE-2026-00001", 0.94, 0.99, now, 9.8, now), ("CVE-2026-00007", 0.35, 0.97, now, 7.8, now),
+                     ("CVE-2026-00012", 0.02, 0.6, now, 6.5, now)])
+    intel.update_clusters(con, days=None)
+    con.commit()
     def st(ok, fetched=0, new=0, error="", ok_ago=720, last_ok=True):
         return dict(ok=ok, last_attempt=now - 720, last_success=(now - ok_ago) if last_ok else None,
                     error=error, fetched=fetched, new=new)
@@ -432,13 +470,14 @@ def sample():
         dict(ts=now - 730, source="Demo · RSS", level="ok", message="40 entries, 6 new"),
         dict(ts=now - 4320, source="update", level="info", message="finished: 3 ok, 1 failed"),
     ])
-    def dash(i, name, sources=None):
-        return dict(id=i, name=name, all=sources is None, sources=sources or [], unread=0)
+    def dash(i, name, sources=None, watch=False):
+        return dict(id=i, name=name, all=sources is None, sources=sources or [], watch=watch, unread=0)
 
     demo_state = dict(users=[dict(id=1, name="Alice"), dict(id=2, name="Bob")], dashboards={
-        "1": [dash(1, "Everything"), dash(2, "Vendor blogs", ["Demo · RSS", "Demo · Sitemap"]),
-              dash(3, "Local feeds", ["Demo · Scrape"])],
-        "2": [dash(4, "Everything"), dash(5, "Only RSS", ["Demo · RSS"])]})
+        "1": [dash(1, "Everything"), dash(2, "Watched", watch=True), dash(3, "Vendor blogs", ["Demo · RSS", "Demo · Sitemap"]),
+              dash(4, "Local feeds", ["Demo · Scrape"])],
+        "2": [dash(5, "Everything"), dash(6, "Only RSS", ["Demo · RSS"])]},
+        watch={"1": ["Lazarus", "Scattered Spider", "Ivanti"], "2": ["phishing", "Mirai"]})
     render(con, {"CVE-2026-00001", "CVE-2026-00007"}, banner="Sample data: fictional headlines, sources and users, layout preview only",
            cfg=cfg, demo=True, demo_state=demo_state)
 
@@ -449,39 +488,102 @@ def _js(obj):
     return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
 
 
-def load_items(con, kev, sources=None, user_id=None):
+_ENTITY_CACHE = {}
+
+
+def _entities(item_id, text):
+    """Entity extraction is cached per item and invalidated when entities.yml changes."""
+    ents = intel.load_entities()
+    hit = _ENTITY_CACHE.get(item_id)
+    if hit and hit[0] is ents:
+        return hit[1]
+    if len(_ENTITY_CACHE) > 20000:
+        _ENTITY_CACHE.clear()
+    found = intel.extract_entities(text, ents)
+    _ENTITY_CACHE[item_id] = (ents, found)
+    return found
+
+
+def load_items(con, kev, sources=None, user_id=None, watch=None):
     """Newest 400 items (only from `sources` if given) plus the Important items of `user_id`
-    (of any user when None). Important items outlive the retention window."""
+    (of any user when None). Important items outlive the retention window.
+    With `watch` (a list of terms) only matching items are returned, searched across the whole history."""
     if sources is not None and not sources:
         return [], []
     src_sql, src_params = "", []
     if sources is not None:
         src_sql = f" AND source IN ({','.join('?' * len(sources))})"
         src_params = list(sources)
-    imp_sql = "SELECT url FROM user_important" + (" WHERE user_id = ?" if user_id is not None else "")
-    rows = con.execute(
-        "SELECT title,url,source,published,summary,cves,tags FROM items WHERE url IN "
-        f"(SELECT url FROM items WHERE 1=1{src_sql} ORDER BY published DESC LIMIT 400) "
-        f"OR (url IN ({imp_sql}){src_sql}) ORDER BY published DESC",
-        src_params + ([user_id] if user_id is not None else []) + src_params).fetchall()
+    cols = "id,title,url,source,published,summary,cves,tags,cluster"
+    rx = None
+    if watch is not None:
+        rx = intel.watch_regex(watch)
+        if not rx:
+            return [], []
+        rows = con.execute(f"SELECT {cols} FROM items WHERE 1=1{src_sql} ORDER BY published DESC", src_params)
+    else:
+        imp_sql = "SELECT url FROM user_important" + (" WHERE user_id = ?" if user_id is not None else "")
+        rows = con.execute(
+            f"SELECT {cols} FROM items WHERE url IN "
+            f"(SELECT url FROM items WHERE 1=1{src_sql} ORDER BY published DESC LIMIT 400) "
+            f"OR (url IN ({imp_sql}){src_sql}) ORDER BY published DESC",
+            src_params + ([user_id] if user_id is not None else []) + src_params)
+    cve_info = intel.cve_scores(con)
+    story = dict(con.execute("SELECT cluster, COUNT(DISTINCT source) FROM items WHERE cluster IS NOT NULL GROUP BY cluster"))
     items, all_tags = [], set()
-    for title, url, source, ts, summary, cves, tags in rows:
+    for item_id, title, url, source, ts, summary, cves, tags, cl in rows:
         cve_list = [c for c in cves.split(",") if c]
         tag_list = [t for t in tags.split(",") if t]
         in_kev = [c for c in cve_list if c in kev]
         if in_kev:
             tag_list.append("KEV")
+        item = dict(id=item_id, title=title, url=url, source=source, ts=ts, summary=summary,
+                    cves=cve_list, kev=in_kev, tags=tag_list, cl=cl or item_id,
+                    ents=_entities(item_id, f"{title} {summary}"))
+        if rx and not intel.watch_hits(item, rx):
+            continue
+        item["score"], item["why"] = intel.score(item, cve_info, story.get(cl, 1))
+        cvss = [cve_info[c] for c in cve_list if c in cve_info]
+        item["epss"] = max((e for e, _ in cvss if e is not None), default=None)
+        item["cvss"] = max((v for _, v in cvss if v is not None), default=None)
         all_tags.update(tag_list)
-        items.append(dict(title=title, url=url, source=source, ts=ts, summary=summary,
-                          cves=cve_list, kev=in_kev, tags=tag_list))
+        items.append(item)
+        if rx and len(items) >= profiles.LIST_LIMIT:
+            break
     return items, sorted(all_tags)
 
 
-def items_payload(con, kev, sources=None, user_id=None):
+def items_payload(con, kev, sources=None, user_id=None, watch=None):
     """What the page needs to redraw itself without a reload (served at /api/items)."""
-    items, tags = load_items(con, kev, sources, user_id)
+    items, tags = load_items(con, kev, sources, user_id, watch)
     updated = con.execute("SELECT MAX(last_attempt) FROM source_status").fetchone()[0]
     return dict(items=items, tags=tags, updated=updated or int(time.time()))
+
+
+def dashboard_unread(con, uid, dashes):
+    """{dashboard id: unread stories}. A story (one card) is unread while any of its articles is unread."""
+    out, terms = {}, None
+    for d in dashes:
+        sources = None if d["all"] else d["sources"]
+        if sources is not None and not sources:
+            out[d["id"]] = 0
+        elif d.get("watch"):
+            terms = profiles.get_watch(con, uid) if terms is None else terms
+            items, _ = load_items(con, set(), sources, uid, terms)
+            read = {u for (u,) in con.execute("SELECT url FROM user_read WHERE user_id = ?", (uid,))}
+            stories = {}
+            for i in items:
+                stories[i["cl"]] = stories.get(i["cl"], False) or i["url"] not in read
+            out[d["id"]] = sum(stories.values())
+        else:
+            where = "" if sources is None else f"WHERE source IN ({','.join('?' * len(sources))})"
+            out[d["id"]] = con.execute(
+                "SELECT COUNT(*) FROM (SELECT COALESCE(cluster, id) AS g, "
+                "MIN(url IN (SELECT url FROM user_read WHERE user_id = ?)) AS r "
+                f"FROM (SELECT id, cluster, url FROM items {where} ORDER BY published DESC LIMIT {profiles.LIST_LIMIT}) "
+                "GROUP BY g) WHERE r = 0",
+                [uid] + (list(sources) if sources is not None else [])).fetchone()[0]
+    return out
 
 
 def render(con, kev, banner="", cfg=None, demo=False, demo_state=None):
@@ -502,13 +604,15 @@ def render(con, kev, banner="", cfg=None, demo=False, demo_state=None):
     print(f"[+] wrote {OUT} ({len(payload['items'])} items)")
 
 
-TEMPLATE = """<!doctype html>
+TEMPLATE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cyber News Dashboard</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1a1d21;--mute:#667;--bd:#dde1e6;--acc:#2563eb;--kev:#dc2626;--star:#d97706}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1216;--card:#171b21;--fg:#e6e9ee;--mute:#8b95a3;--bd:#2a313b;--acc:#60a5fa;--kev:#f87171;--star:#fbbf24}}
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1a1d21;--mute:#667;--bd:#dde1e6;--acc:#2563eb;--kev:#dc2626;--star:#d97706;
+--watch:#0d9488;--watchbg:#effaf8;--actor:#9333ea;--malw:#db2777;--tech:#0e7490}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1216;--card:#171b21;--fg:#e6e9ee;--mute:#8b95a3;--bd:#2a313b;--acc:#60a5fa;--kev:#f87171;--star:#fbbf24;
+--watch:#2dd4bf;--watchbg:#13221f;--actor:#c084fc;--malw:#f472b6;--tech:#22d3ee}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
 main{max-width:900px;margin:0 auto;padding:20px 16px}
 h1{font-size:1.4rem;margin:0}.sub{color:var(--mute);font-size:.85rem}
@@ -563,8 +667,37 @@ h3{font-size:1rem;margin:18px 0 8px}h3 label{font-weight:400;font-size:.8rem;col
 .chk{font-size:.85rem;color:var(--mute);display:flex;align-items:center;gap:6px;margin:8px 0 4px}
 .urow{display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid var(--bd)}.urow .nm{flex:1}
 .dcard{border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin-top:10px}.dcard.dirty{border-color:var(--acc)}
-.srcs{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:2px 12px;margin:6px 0 10px}
+.dd{border:1px solid var(--bd);border-radius:8px;margin:6px 0 10px;background:var(--card)}
+.dd>summary{cursor:pointer;padding:7px 12px;font-size:.88rem;list-style:none;display:flex;justify-content:space-between;gap:8px}
+.dd>summary::-webkit-details-marker{display:none}.dd>summary::after{content:"▾";opacity:.7}.dd[open]>summary::after{content:"▴"}
+.dd[open]>summary{border-bottom:1px solid var(--bd)}.dd.dis>summary{opacity:.6}
+.ddb{padding:8px 12px}.ddb .row{margin-bottom:6px}.ddb input[type=search]{flex:1;min-width:0}
+.srcs{max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:3px;margin:6px 0 0}
+.srcs label[hidden]{display:none}
 .srcs label{font-size:.85rem;display:flex;align-items:center;gap:6px;cursor:pointer}.srcs label.off{opacity:.6}
+.qrow{display:flex;gap:8px}.qrow input{flex:1;min-width:0}.qrow select{flex:none;padding:8px 10px}
+.chip.wt{border-color:var(--watch);color:var(--watch)}.chip.wt.on{background:var(--watch);border-color:var(--watch);color:#fff}
+.chip.top{border-color:var(--kev);color:var(--kev)}.chip.top.on{background:var(--kev);border-color:var(--kev);color:#fff}
+.chip.ef{border-style:dashed}
+.card.watch{background:var(--watchbg);border-color:var(--watch)}
+.card.watch:not(.imp){border-left:4px solid var(--watch)}
+mark{background:color-mix(in srgb,var(--watch) 35%,transparent);color:inherit;border-radius:3px;padding:0 2px}
+.ctr{display:flex;align-items:center;gap:6px;flex:none}
+.score{font-size:.72rem;font-weight:700;border:1px solid var(--bd);color:var(--mute);border-radius:6px;padding:0 7px;cursor:help;line-height:1.6}
+.score.md{border-color:var(--star);color:var(--star)}.score.hi{background:var(--kev);border-color:var(--kev);color:#fff}
+.also{font-size:.8rem;color:var(--mute);margin:2px 0 4px}.card .also a{font-weight:500;color:var(--acc)}
+.ents{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 6px}
+.ent{border:1px solid var(--bd);background:none;border-radius:4px;font:inherit;font-size:.72rem;padding:0 6px;cursor:pointer;color:var(--mute)}
+.ent.actor{border-color:var(--actor);color:var(--actor)}.ent.malware{border-color:var(--malw);color:var(--malw)}
+.ent.technique{border-color:var(--tech);color:var(--tech)}.ent.on{outline:2px solid currentColor}
+.tag.wt{border-color:var(--watch);color:var(--watch);font-weight:600}
+.trend{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:-8px 0 14px;font-size:.78rem;color:var(--mute)}
+.entp{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px 14px;margin-bottom:12px}
+.entp .hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.entp .hd .rd{margin-left:auto}
+.tl{display:flex;align-items:flex-end;gap:2px;height:44px;margin-top:8px;border-bottom:1px solid var(--bd)}
+.tl i{flex:1;background:var(--acc);border-radius:2px 2px 0 0;min-height:0}
+.tlx{display:flex;justify-content:space-between;font-size:.7rem;color:var(--mute)}
+textarea{width:100%;padding:8px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;resize:vertical}
 </style></head><body><main>
 <h1>Cyber News Dashboard</h1>
 <div class="top"><div class="sub">Updated <span id="updated"></span> · <span id="count"></span></div>
@@ -573,8 +706,11 @@ h3{font-size:1rem;margin:18px 0 8px}h3 label{font-weight:400;font-size:.8rem;col
 __BANNER__
 <div class="dashbar" id="dashbar" hidden></div>
 <nav class="tabs" id="tabs"></nav>
-<input id="q" type="search" placeholder="Search title, CVE, source…">
+<div class="qrow" id="qrow"><input id="q" type="search" placeholder="Search title, CVE, source, actor…">
+<select id="sort" aria-label="Sort"><option value="new">Newest first</option><option value="score">Highest score</option></select></div>
 <div class="chips" id="chips"></div>
+<div class="trend" id="trend"></div>
+<div class="entp" id="entPanel" hidden></div>
 <div id="list"></div>
 <section id="cfg" hidden>
 <div class="cfgbar"><span id="cfgInfo"></span><button class="rd" id="upd" hidden>Update now</button></div>
@@ -586,6 +722,10 @@ __BANNER__
 <div class="box" id="accBox" hidden><b>Users</b> <span class="meta">Profiles without passwords: each has their own dashboards and read / Important flags. Anyone who can open this page can switch to any of them.</span>
 <div id="userList"></div>
 <div class="row"><input id="fUser" placeholder="New user name" maxlength="40" aria-label="New user name"><button class="rd" id="fUserAdd">Add user</button></div></div>
+<div class="box" id="watchBox" hidden><b>Watchlist of <span id="watchOwner"></span></b>
+<div class="meta">Comma separated keywords, names, CVE ids or tags, e.g. <i>Lazarus, Scattered Spider, php2shell, KEV</i>. Matching news are highlighted in every dashboard; nothing is sent anywhere. Whole words, case-insensitive.</div>
+<div class="row"><textarea id="fWatch" rows="3" aria-label="Watchlist" placeholder="Lazarus, Scattered Spider, php2shell"></textarea></div>
+<div class="row"><button class="rd pri" id="fWatchSave">Save watchlist</button><button class="rd" id="fWatchDash" hidden>+ Create a "Watched" dashboard</button><span class="meta" id="watchInfo"></span></div></div>
 <div class="box" id="dashBox" hidden><b>Dashboards of <span id="dashOwner"></span></b>
 <div class="meta">A dashboard shows only the sources you tick. The list of sources is shared by all users.</div>
 <div id="dashEditor"></div>
@@ -603,7 +743,7 @@ __BANNER__
 <script>
 let DATA=__DATA__, TAGS=__TAGS__;
 const DEMO=__DEMO__, DEMOSTATE=__DEMOSTATE__, EMBEDDED=DATA;
-const KEY="cnd:read", IKEY="cnd:imp", AKEY="cnd:auto", UKEY="cnd:user", DKEY="cnd:dash:";
+const KEY="cnd:read", IKEY="cnd:imp", AKEY="cnd:auto", UKEY="cnd:user", DKEY="cnd:dash:", SKEY="cnd:sort";
 const VIEWS={all:"All",unread:"Not read",read:"Read",config:"Config"};
 const EVERY=[[0,"Off (manual only)"],[10,"10 minutes"],[15,"15 minutes"],[30,"30 minutes"],[60,"1 hour"],[120,"2 hours"],[240,"4 hours"],[720,"12 hours"]];
 const AUTO_MS=30000, STATIC_RELOAD_MS=600000;
@@ -611,7 +751,10 @@ let active=new Set(), q="", view="all", onlyImp=false, read=new Set(), important
 let CFG=__CFG__, editable=DEMO, msg="", errOnly=false, poll=null, wasUpdating=false, synced=false;
 let dataTs=__GENERATED__, known=new Set(), auto=false, autoT=null, loadedFor="";
 let USERS=[], me=null, DASHES=[], dash=null, drafts={};
+let WATCH=[], wrx=null, onlyWatch=false, topDay=false, ents=new Set(), G=[], GBY=new Map(), ENTLBL={}, watchDirty=false;
+let sortBy=lsRaw0("cnd:sort")==="score"?"score":"new";
 const loadedAt=Date.now();
+function lsRaw0(k){try{return localStorage.getItem(k)}catch(e){return null}}
 const $=id=>document.getElementById(id);
 const lsRaw=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
 const lsGet=k=>{try{return JSON.parse(lsRaw(k)||"[]")}catch(e){return []}};
@@ -620,14 +763,36 @@ const save=()=>lsSet(KEY,JSON.stringify([...read]));
 const saveImp=()=>lsSet(IKEY,JSON.stringify([...important]));
 read=new Set(lsGet(KEY));important=new Set(lsGet(IKEY));
 try{auto=localStorage.getItem(AKEY)==="1"}catch(e){}
-function setData(items,tags){DATA=items;TAGS=tags;known=new Set(DATA.map(i=>i.url))}
+// ---- watchlist matching: the same rule as intel.watch_regex (whole words, case-insensitive)
+const reEsc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+function mkWatch(terms){if(!terms.length)return null;
+  return new RegExp("(?<![\\p{L}\\p{N}\\p{M}_$])("+terms.slice().sort((a,b)=>b.length-a.length).map(reEsc).join("|")+")(?![\\p{L}\\p{N}\\p{M}_$])","giu")}
+const entNames=i=>Object.values(i.ents||{}).flat().map(n=>Array.isArray(n)?n[0]+" "+n[1]:n);
+function hitsOf(i,rx){rx=rx===undefined?wrx:rx;if(!rx)return [];
+  const t=[i.title,i.summary,i.tags.join(" "),i.cves.join(" "),entNames(i).join(" | ")].join(" | ");
+  const canon=new Map(WATCH.map(w=>[w.toLowerCase(),w]));
+  return [...new Set([...t.matchAll(rx)].map(m=>canon.get(m[1].toLowerCase())||m[1]))]}
+function entKeys(i){const out=[];for(const [cat,v] of Object.entries(i.ents||{}))for(const n of v){
+  const k=cat+":"+(Array.isArray(n)?n[0]:n);ENTLBL[k]=Array.isArray(n)?(n[1]?n[0]+" · "+n[1]:n[0]):n;out.push(k)}return out}
+// one card per story: articles of the same story (same cluster) from different sources are grouped
+function group(items){const m=new Map();
+  for(const i of items){const k=i.cl||i.url;if(!m.has(k))m.set(k,[]);m.get(k).push(i)}
+  // the card shows the highest scored article of the story (the earliest one on a tie)
+  return [...m.values()].map(ms=>{const p=ms.reduce((a,b)=>((b.score||0)>(a.score||0)||((b.score||0)===(a.score||0)&&b.ts<a.ts))?b:a),best=p;
+    return {m:ms,p,ts:Math.max(...ms.map(i=>i.ts)),score:best.score||0,why:best.why||[],
+      hits:[...new Set(ms.flatMap(i=>i._hits))],ek:[...new Set(ms.flatMap(i=>i._ek))]}})}
+function prep(){wrx=mkWatch(WATCH);for(const i of DATA){i._hits=hitsOf(i);i._ek=entKeys(i);i._names=entNames(i).join(" ")}
+  G=group(DATA);GBY=new Map(G.map(g=>[g.p.url,g]))}
+const isRead=g=>g.m.every(i=>read.has(i.url)), isImp=g=>g.m.some(i=>important.has(i.url));
+function setData(items,tags){DATA=items;TAGS=tags;known=new Set(DATA.map(i=>i.url));prep()}
 const tagsOf=items=>[...new Set(items.flatMap(i=>i.tags))].sort();
 const curDash=()=>DASHES.find(d=>d.id===dash);
-// demo preview: users and dashboards live in the page, filtering happens here
-function applyDemo(){const d=curDash();const items=!d||d.all?EMBEDDED:EMBEDDED.filter(i=>d.sources.includes(i.source));setData(items,tagsOf(items))}
-const demoUnread=d=>EMBEDDED.filter(i=>(d.all||d.sources.includes(i.source))&&!read.has(i.url)).length;
+// demo preview: users, dashboards and watchlists live in the page, filtering happens here
+const demoItems=d=>{const rx=mkWatch(WATCH);return EMBEDDED.filter(i=>(!d||d.all||d.sources.includes(i.source))&&(!d||!d.watch||hitsOf(i,rx).length))};
+function applyDemo(){const items=demoItems(curDash());setData(items,tagsOf(items))}
+const demoUnread=d=>group(demoItems(d).map(i=>Object.assign(i,{_hits:i._hits||[],_ek:i._ek||[]}))).filter(g=>!isRead(g)).length;
 setData(DATA,TAGS);
-if(DEMO&&DEMOSTATE){USERS=DEMOSTATE.users;me=USERS[0].id;DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;applyDemo()}
+if(DEMO&&DEMOSTATE){USERS=DEMOSTATE.users;me=USERS[0].id;DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];applyDemo()}
 read=new Set([...read].filter(u=>known.has(u)));
 important=new Set([...important].filter(u=>known.has(u)));
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -648,7 +813,7 @@ async function api(path,body){
 function syncDrafts(){
   const ids=new Set(DASHES.map(d=>String(d.id)));
   for(const k of Object.keys(drafts))if(k!=="new"&&!ids.has(k))delete drafts[k];
-  for(const d of DASHES){const k=String(d.id);if(!drafts[k]||!drafts[k].dirty)drafts[k]={name:d.name,all:d.all,sources:[...d.sources],dirty:false}}}
+  for(const d of DASHES){const k=String(d.id);if(!drafts[k]||!drafts[k].dirty)drafts[k]={name:d.name,all:d.all,watch:!!d.watch,sources:[...d.sources],dirty:false,open:drafts[k]&&drafts[k].open,filter:drafts[k]&&drafts[k].filter}}}
 async function loadRemote(){
   let u;
   try{u=await getJSON("api/users")}catch(e){return}
@@ -656,9 +821,10 @@ async function loadRemote(){
   USERS=u.users;
   if(!USERS.some(x=>x.id===me)){const s=Number(lsRaw(UKEY));me=USERS.some(x=>x.id===s)?s:USERS[0].id;lsSet(UKEY,String(me))}
   try{
-    const [a,b,c]=await Promise.all([getJSON("api/read"),getJSON("api/important"),getJSON("api/dashboards")]);
-    if(!Array.isArray(a.read)||!Array.isArray(b.important)||!Array.isArray(c.dashboards))return;
+    const [a,b,c,w]=await Promise.all([getJSON("api/read"),getJSON("api/important"),getJSON("api/dashboards"),getJSON("api/watch")]);
+    if(!Array.isArray(a.read)||!Array.isArray(b.important)||!Array.isArray(c.dashboards)||!Array.isArray(w.terms))return;
     read=new Set(a.read);important=new Set(b.important);DASHES=c.dashboards;synced=true;save();saveImp();
+    if(w.terms.join("\n")!==WATCH.join("\n")){WATCH=w.terms;prep()}
   }catch(e){return}
   syncDrafts();
   if(!DASHES.some(d=>d.id===dash)){const w=Number(lsRaw(DKEY+me));dash=DASHES.some(d=>d.id===w)?w:(DASHES[0]?DASHES[0].id:null)}
@@ -679,12 +845,12 @@ async function loadConfig(){
     render()}catch(e){}}
 async function selectDash(id){
   if(id===dash)return;
-  dash=id;lsSet(DKEY+me,String(id));active.clear();
+  dash=id;lsSet(DKEY+me,String(id));active.clear();ents.clear();
   if(DEMO){applyDemo();render();return}
   await loadItems()}
 async function switchUser(id){
-  me=id;lsSet(UKEY,String(id));dash=null;active.clear();onlyImp=false;drafts={};
-  if(DEMO){DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;syncDrafts();applyDemo();render();return}
+  me=id;lsSet(UKEY,String(id));dash=null;active.clear();ents.clear();onlyImp=false;onlyWatch=false;drafts={};watchDirty=false;
+  if(DEMO){DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();render();return}
   await loadRemote()}
 // ---- auto-refresh
 async function tick(){
@@ -712,12 +878,20 @@ function dcard(id,d,names){
   return `<div class="dcard ${d.dirty?"dirty":""}" data-id="${esc(id)}">
     <div class="row"><input data-f="name" value="${esc(d.name)}" maxlength="40" placeholder="Dashboard name" aria-label="Dashboard name"></div>
     <label class="chk"><input type="checkbox" data-f="all" ${d.all?"checked":""}> All sources (including ones added later)</label>
-    <div class="srcs">${sources}</div>
+    <label class="chk"><input type="checkbox" data-f="watch" ${d.watch?"checked":""}> 👁 Only news matching my watchlist</label>
+    <details class="dd ${d.all?"dis":""}" ${d.open?"open":""}><summary>${d.all?"All sources":d.sources.length+" of "+all.length+" sources selected"}</summary>
+      <div class="ddb"><div class="row"><input type="search" data-f="filter" value="${esc(d.filter||"")}" placeholder="Filter sources..." aria-label="Filter sources" ${d.all?"disabled":""}>
+      <button class="rd" data-da="pickall" ${d.all?"disabled":""}>Select shown</button><button class="rd" data-da="pickclear" ${d.all?"disabled":""}>Clear shown</button></div>
+      <div class="srcs">${sources}</div></div></details>
     <div class="row"><button class="rd pri" data-da="save">${id==="new"?"Create":"Save"}</button>
     ${id==="new"?`<button class="rd" data-da="cancel">Cancel</button>`:`<button class="rd" data-da="delete">Delete</button>`}</div></div>`}
 function renderAccounts(force){
   const on=editable&&(synced||DEMO)&&USERS.length>0;
-  $("accBox").hidden=!on;$("dashBox").hidden=!on;if(!on)return;
+  $("accBox").hidden=!on;$("dashBox").hidden=!on;$("watchBox").hidden=!on;if(!on)return;
+  const mineW=USERS.find(u=>u.id===me);$("watchOwner").textContent=mineW?mineW.name:"";
+  const ta=$("fWatch");if(document.activeElement!==ta&&!watchDirty)ta.value=WATCH.join(", ");
+  $("watchInfo").textContent=WATCH.length?WATCH.length+" term"+(WATCH.length>1?"s":"")+" · "+G.filter(g=>g.hits.length).length+" matching stories in this dashboard":"Empty";
+  $("fWatchDash").hidden=!WATCH.length||DASHES.some(d=>d.watch);
   // never rebuild while somebody is typing in a text field of these boxes (checkboxes and buttons are fine)
   const ae=document.activeElement;
   if(!force&&ae&&ae.matches("#accBox input:not([type=checkbox]),#dashBox input:not([type=checkbox])"))return;
@@ -725,11 +899,12 @@ function renderAccounts(force){
     <button class="rd" data-ua="rename" data-id="${u.id}">Rename</button>${USERS.length>1?`<button class="rd" data-ua="delete" data-id="${u.id}">Delete</button>`:""}</div>`).join("");
   const mine=USERS.find(u=>u.id===me);$("dashOwner").textContent=mine?mine.name:"";
   const names=CFG.sources.map(s=>s.name);
-  $("dashEditor").innerHTML=Object.keys(drafts).map(id=>dcard(id,drafts[id],names)).join("")}
+  $("dashEditor").innerHTML=Object.keys(drafts).map(id=>dcard(id,drafts[id],names)).join("");
+  $("dashEditor").querySelectorAll(".dcard").forEach(applyFilter)}
 function renderConfig(){
   $("cfgInfo").textContent="Last update: "+(CFG.last_update?ago(CFG.last_update):"never")+(CFG.updating?" · updating...":"");
   $("upd").hidden=!editable;$("upd").disabled=!!CFG.updating;$("addBox").hidden=!editable;
-  const note=editable?msg:"Read-only view: status as of the last build. Users, dashboards, adding sources and the refresh schedule need the self-hosted server (see README).";
+  const note=editable?msg:"Read-only view: status as of the last build. Users, dashboards, the watchlist, adding sources and the refresh schedule need the self-hosted server (see README).";
   $("cfgMsg").hidden=!note;$("cfgMsg").textContent=note;
   renderSched();renderAccounts();
   $("cfgTable").innerHTML=CFG.sources.length?CFG.sources.map(s=>{
@@ -746,16 +921,57 @@ function renderConfig(){
     <span class="tag ${l.level==="error"?"kev":""}">${l.level==="error"?"FAILED":l.level==="ok"?"OK":"INFO"}</span> <b>${esc(l.source)}</b> ${esc(l.message)}</div>`).join(""):`<div class="empty">No log entries.</div>`;
 }
 // ---- main render
+const TOP_N=10;
+function entChip(k,on){const cat=k.split(":")[0];return `<button class="ent ${cat} ${on?"on":""}" data-e="${esc(k)}" title="${cat==="technique"?"MITRE ATT&CK technique":cat==="actor"?"Threat actor":cat==="malware"?"Malware / tool":"Vendor / product"} - click to filter">${esc(ENTLBL[k]||k.split(":").slice(1).join(":"))}</button>`}
+function hl(t){if(!wrx||!t)return esc(t||"");let out="",last=0;
+  t.replace(wrx,(m,g1,off)=>{out+=esc(t.slice(last,off))+"<mark>"+esc(m)+"</mark>";last=off+m.length;return m});
+  return out+esc(t.slice(last))}
+function storyCard(g){
+  const p=g.p,r=isRead(g),s=isImp(g),w=g.hits.length>0,others=g.m.filter(i=>i!==p).sort((a,b)=>a.ts-b.ts);
+  const lvl=g.score>=60?"hi":g.score>=30?"md":"lo";
+  const tags=[...new Set(g.m.flatMap(i=>i.tags))],cves=[...new Set(g.m.flatMap(i=>i.cves))],kev=new Set(g.m.flatMap(i=>i.kev));
+  const ek=g.ek.slice().sort((a,b)=>["actor","malware","technique","vendor"].indexOf(a.split(":")[0])-["actor","malware","technique","vendor"].indexOf(b.split(":")[0]));
+  return `<div class="card ${r?"read":""} ${s?"imp":""} ${w?"watch":""}">
+    <div class="card-top"><a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${hl(p.title)}</a>
+    <span class="ctr">${g.score?`<span class="score ${lvl}" title="Importance ${g.score}/100: ${esc(g.why.join(", "))}">${g.score}</span>`:""}
+    <button class="star ${s?"on":""}" data-s="${esc(p.url)}" aria-pressed="${s}" title="${s?"Remove Important flag":"Flag as Important"}">${s?"★":"☆"}</button></span></div>
+    <div class="meta">${esc(p.source)} · ${fmtDay(p.ts)} · ${ago(p.ts)}${others.length?` · <b>${g.m.length} sources</b>`:""}</div>
+    ${p.summary?`<div class="sum">${hl(p.summary)}</div>`:""}
+    ${others.length?`<div class="also">Also covered by: ${others.map(o=>`<a href="${esc(o.url)}" target="_blank" rel="noopener noreferrer" title="${esc(o.title)}">${esc(o.source)}</a>`).join(" · ")}</div>`:""}
+    ${ek.length?`<div class="ents">${ek.map(k=>entChip(k,ents.has(k))).join("")}</div>`:""}
+    <div class="foot"><div>${g.hits.map(h=>`<span class="tag wt" title="Matches your watchlist">👁 ${esc(h)}</span>`).join("")}${tags.map(t=>`<span class="tag ${t==="KEV"?"kev":""}">${esc(t)}</span>`).join("")}
+    ${cves.slice(0,5).map(c=>`<span class="tag ${kev.has(c)?"kev":""}">${esc(c)}</span>`).join("")}</div>
+    <button class="rd" data-g="${esc(p.url)}">${r?"Mark as unread":"Mark as read"}</button></div></div>`}
+function renderTrend(){
+  const since=Date.now()/1000-7*86400,c=new Map();
+  for(const g of G)if(g.ts>=since)for(const k of g.ek)if(!k.startsWith("vendor:"))c.set(k,(c.get(k)||0)+1);
+  const top=[...c.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,10);
+  $("trend").innerHTML=top.length?`<span>Trending (7 days):</span>`+top.map(([k,n])=>entChip(k,ents.has(k)).replace("</button>",` ${n}</button>`)).join(""):"";
+  $("trend").hidden=!top.length}
+function renderEntPanel(){
+  const el=$("entPanel");if(ents.size!==1){el.hidden=true;return}
+  const k=[...ents][0],gs=G.filter(g=>g.ek.includes(k)),days=30,now=Date.now()/1000,bins=new Array(days).fill(0);
+  for(const g of gs){const d=Math.floor((now-g.ts)/86400);if(d>=0&&d<days)bins[days-1-d]++}
+  const mx=Math.max(1,...bins),first=gs.length?Math.min(...gs.map(g=>g.p.ts)):null,last=gs.length?Math.max(...gs.map(g=>g.ts)):null;
+  el.hidden=false;
+  el.innerHTML=`<div class="hd">${entChip(k,true)}<b>${gs.length} stor${gs.length===1?"y":"ies"}</b>
+    <span class="meta">${first?"first seen "+ago(first)+" · last "+ago(last):""}</span><button class="rd" data-e="${esc(k)}">Clear filter</button></div>
+    <div class="tl" title="Stories per day, last ${days} days">${bins.map((b,n)=>`<i style="height:${b?Math.max(8,Math.round(b/mx*100)):0}%" title="${b} on ${new Date((now-(days-1-n)*86400)*1000).toLocaleDateString()}"></i>`).join("")}</div>
+    <div class="tlx"><span>${days} days ago</span><span>today</span></div>`}
 function render(){
   const cfg=view==="config";
-  const nRead=DATA.filter(i=>read.has(i.url)).length,nImp=DATA.filter(i=>important.has(i.url)).length;
-  const n={all:DATA.length,read:nRead,unread:DATA.length-nRead};
-  const f=DATA.filter(i=>(view==="all"||(view==="read")===read.has(i.url))&&
-    (!onlyImp||important.has(i.url))&&
-    (!active.size||[...active].every(t=>i.tags.includes(t)))&&
-    (!q||(i.title+i.source+i.summary+i.cves.join(" ")).toLowerCase().includes(q)));
+  const nRead=G.filter(isRead).length,nImp=G.filter(isImp).length,nW=G.filter(g=>g.hits.length).length;
+  const n={all:G.length,read:nRead,unread:G.length-nRead};
+  const now=Date.now()/1000;
+  let f=G.filter(g=>(view==="all"||(view==="read")===isRead(g))&&
+    (!onlyImp||isImp(g))&&(!onlyWatch||g.hits.length)&&
+    (!active.size||[...active].every(t=>g.m.some(i=>i.tags.includes(t))))&&
+    (!ents.size||[...ents].every(k=>g.ek.includes(k)))&&
+    (!q||g.m.some(i=>(i.title+" "+i.source+" "+i.summary+" "+i.cves.join(" ")+" "+i._names).toLowerCase().includes(q))));
+  if(topDay)f=f.filter(g=>g.ts>=now-86400).sort((a,b)=>b.score-a.score||b.ts-a.ts).slice(0,TOP_N);
+  else if(sortBy==="score")f=f.slice().sort((a,b)=>b.score-a.score||b.ts-a.ts);
   shown=cfg?[]:f;
-  const bulkN=cfg?0:view==="read"?f.length:f.filter(i=>!read.has(i.url)).length;
+  const bulkN=cfg?0:view==="read"?f.length:f.filter(g=>!isRead(g)).length;
   const failed=CFG.sources.filter(s=>s.enabled&&s.status&&!s.status.ok).length;
   $("updated").textContent=fmtFull(dataTs);
   const multi=(synced||DEMO)&&USERS.length>1,sel=$("userSel");
@@ -763,41 +979,51 @@ function render(){
   if(multi&&document.activeElement!==sel)sel.innerHTML=USERS.map(u=>`<option value="${u.id}" ${u.id===me?"selected":""}>👤 ${esc(u.name)}</option>`).join("");
   const bar=(synced||DEMO)&&DASHES.length>1&&!cfg;
   $("dashbar").hidden=!bar;
-  if(bar)$("dashbar").innerHTML=DASHES.map(d=>`<button class="dash ${d.id===dash?"on":""}" data-d="${d.id}" aria-pressed="${d.id===dash}">${esc(d.name)}<span class="cnt">${d.id===dash?n.unread:DEMO?demoUnread(d):(d.unread||0)}</span></button>`).join("");
+  if(bar)$("dashbar").innerHTML=DASHES.map(d=>`<button class="dash ${d.id===dash?"on":""}" data-d="${d.id}" aria-pressed="${d.id===dash}">${d.watch?"👁 ":""}${esc(d.name)}<span class="cnt">${d.id===dash?n.unread:DEMO?demoUnread(d):(d.unread||0)}</span></button>`).join("");
   $("tabs").innerHTML=Object.keys(VIEWS).map(v=>`<button class="tab ${v===view?"on":""}" data-v="${v}">${VIEWS[v]}${v==="config"?(failed?" ⚠ "+failed:""):" ("+n[v]+")"}</button>`).join("")+
     (bulkN?`<button class="rd" id="bulk">${view==="read"?"Mark all as unread":"Mark all as read"} (${bulkN})</button>`:"");
-  for(const id of ["q","chips","list"])$(id).hidden=cfg;
+  for(const id of ["qrow","chips","list","trend"])$(id).hidden=cfg;
   $("cfg").hidden=!cfg;
-  if(cfg){$("count").textContent=CFG.sources.length+" sources";renderConfig();return}
+  if(cfg){$("entPanel").hidden=true;$("count").textContent=CFG.sources.length+" sources";renderConfig();return}
+  $("sort").value=sortBy;$("sort").disabled=topDay;
   $("chips").innerHTML=`<button class="chip imp ${onlyImp?"on":""}" data-imp="1" aria-pressed="${onlyImp}">★ Important (${nImp})</button>`+
+    (WATCH.length?`<button class="chip wt ${onlyWatch?"on":""}" data-watch="1" aria-pressed="${onlyWatch}" title="News matching your watchlist">👁 Watched (${nW})</button>`:"")+
+    `<button class="chip top ${topDay?"on":""}" data-top="1" aria-pressed="${topDay}" title="The ${TOP_N} highest scored stories of the last 24 hours">🔥 Top 24h</button>`+
+    [...ents].map(k=>`<button class="chip on ef" data-e="${esc(k)}" title="Remove filter">✕ ${esc(ENTLBL[k]||k)}</button>`).join("")+
     TAGS.map(t=>`<button class="chip ${active.has(t)?"on":""}" data-t="${esc(t)}">${esc(t)}</button>`).join("");
-  $("count").textContent=f.length+" items";
-  $("list").innerHTML=f.length?f.map(i=>{const r=read.has(i.url),s=important.has(i.url);return `<div class="card ${r?"read":""} ${s?"imp":""}">
-    <div class="card-top"><a href="${esc(i.url)}" target="_blank" rel="noopener noreferrer">${esc(i.title)}</a>
-    <button class="star ${s?"on":""}" data-s="${esc(i.url)}" aria-pressed="${s}" title="${s?"Remove Important flag":"Flag as Important"}">${s?"★":"☆"}</button></div>
-    <div class="meta">${esc(i.source)} · ${fmtDay(i.ts)} · ${ago(i.ts)}</div>
-    ${i.summary?`<div class="sum">${esc(i.summary)}</div>`:""}
-    <div class="foot"><div>${i.tags.map(t=>`<span class="tag ${t==="KEV"?"kev":""}">${esc(t)}</span>`).join("")}
-    ${i.cves.slice(0,5).map(c=>`<span class="tag ${i.kev.includes(c)?"kev":""}">${esc(c)}</span>`).join("")}</div>
-    <button class="rd" data-u="${esc(i.url)}">${r?"Mark as unread":"Mark as read"}</button></div></div>`}).join(""):
-    `<div class="empty">${onlyImp?"No important items match. Click ☆ on a card to flag it.":EMPTY[view]}</div>`;
+  renderTrend();renderEntPanel();
+  const d=curDash(),watchEmpty=d&&d.watch&&!WATCH.length;
+  $("count").textContent=f.length+" stories";
+  $("list").innerHTML=f.length?f.map(storyCard).join(""):
+    `<div class="empty">${watchEmpty?"Your watchlist is empty. Add keywords in Config → Watchlist.":onlyImp?"No important items match. Click ☆ on a card to flag it.":onlyWatch?"Nothing matches your watchlist here.":topDay?"No stories in the last 24 hours.":EMPTY[view]}</div>`;
 }
 // ---- events
+function toggleEnt(k){ents.has(k)?ents.delete(k):ents.add(k);render();if(ents.has(k))window.scrollTo({top:0,behavior:"smooth"})}
 $("chips").onclick=e=>{const b=e.target.closest("button");if(!b)return;
   if(b.dataset.imp)onlyImp=!onlyImp;
+  else if(b.dataset.watch)onlyWatch=!onlyWatch;
+  else if(b.dataset.top)topDay=!topDay;
+  else if(b.dataset.e){toggleEnt(b.dataset.e);return}
   else if(b.dataset.t){const t=b.dataset.t;active.has(t)?active.delete(t):active.add(t)}
   else return;
   render()};
+for(const id of ["trend","entPanel"])$(id).onclick=e=>{const b=e.target.closest("[data-e]");if(b)toggleEnt(b.dataset.e)};
+$("sort").onchange=e=>{sortBy=e.target.value==="score"?"score":"new";lsSet(SKEY,sortBy);render()};
 $("tabs").onclick=e=>{
   if(e.target.id==="bulk"){const mark=view!=="read";
-    shown.forEach(i=>mark?read.add(i.url):read.delete(i.url));save();push(shown.map(i=>i.url),mark);render();return}
+    const urls=shown.flatMap(g=>g.m.map(i=>i.url));
+    urls.forEach(u=>mark?read.add(u):read.delete(u));save();push(urls,mark);render();return}
   const v=e.target.dataset.v;if(!v)return;
   view=v;try{history.replaceState(null,"","#"+v)}catch(_){}render();if(v==="config")loadConfig()};
 $("list").onclick=e=>{
+  const en=e.target.closest(".ent");if(en){toggleEnt(en.dataset.e);return}
   const st=e.target.closest(".star");
-  if(st){const u=st.dataset.s,flag=!important.has(u);flag?important.add(u):important.delete(u);saveImp();pushImp([u],flag);render();return}
+  if(st){const g=GBY.get(st.dataset.s);if(!g)return;const flag=!isImp(g);
+    const urls=flag?[g.p.url]:g.m.map(i=>i.url).filter(u=>important.has(u));
+    urls.forEach(u=>flag?important.add(u):important.delete(u));saveImp();pushImp(urls,flag);render();return}
   const b=e.target.closest(".rd");if(!b)return;
-  const u=b.dataset.u,flag=!read.has(u);flag?read.add(u):read.delete(u);save();push([u],flag);render()};
+  const g=GBY.get(b.dataset.g);if(!g)return;
+  const flag=!isRead(g),urls=g.m.map(i=>i.url);urls.forEach(u=>flag?read.add(u):read.delete(u));save();push(urls,flag);render()};
 $("dashbar").onclick=e=>{const b=e.target.closest("[data-d]");if(b)selectDash(Number(b.dataset.d))};
 $("userSel").onchange=e=>switchUser(Number(e.target.value));
 $("q").oninput=e=>{q=e.target.value.toLowerCase();render()};
@@ -822,26 +1048,50 @@ $("accBox").onclick=async e=>{
       await api("api/users/delete",{id});msg="User deleted.";if(id===me){me=null;dash=null;drafts={}}await loadRemote()}
     else return;
   }catch(err){msg="Error: "+err.message;render()}};
+// watchlist
+$("fWatch").oninput=()=>{watchDirty=true};
+$("watchBox").onclick=async e=>{
+  const b=e.target.closest("button");if(!b)return;
+  try{
+    if(b.id==="fWatchSave"){const r=await api("api/watch",{terms:$("fWatch").value});
+      WATCH=r.terms;watchDirty=false;$("fWatch").value=WATCH.join(", ");prep();
+      msg=WATCH.length?`Watchlist saved: ${WATCH.length} term${WATCH.length>1?"s":""}.`:"Watchlist cleared.";
+      const d=curDash();if(d&&d.watch)await loadItems();await refreshDashes();render()}
+    else if(b.id==="fWatchDash"){const r=await api("api/dashboards",{name:"Watched",all:true,watch:true,sources:[]});
+      msg='Dashboard "Watched" created.';await refreshDashes();await selectDash(r.id);renderAccounts(true);render()}
+  }catch(err){msg="Error: "+err.message;render()}};
 // dashboards (drafts survive re-renders; nothing is sent until Save)
 const card=el=>el.closest(".dcard");
+function applyFilter(c){const d=drafts[c.dataset.id],q=(d.filter||"").toLowerCase();
+  c.querySelectorAll(".srcs label").forEach(l=>{l.hidden=!!q&&!l.textContent.toLowerCase().includes(q)})}
+function updCount(c){const d=drafts[c.dataset.id],n=c.querySelectorAll(".srcs input").length;
+  c.querySelector(".dd summary").textContent=d.all?"All sources":d.sources.length+" of "+n+" sources selected"}
 $("dashBox").addEventListener("input",e=>{
-  const c=card(e.target);if(!c||e.target.dataset.f!=="name")return;
-  const d=drafts[c.dataset.id];d.name=e.target.value;d.dirty=true;c.classList.add("dirty")});
+  const c=card(e.target);if(!c)return;const f=e.target.dataset.f,d=drafts[c.dataset.id];
+  if(f==="filter"){d.filter=e.target.value;applyFilter(c);return}
+  if(f!=="name")return;
+  d.name=e.target.value;d.dirty=true;c.classList.add("dirty")});
+$("dashBox").addEventListener("toggle",e=>{const c=card(e.target);if(c&&e.target.classList.contains("dd"))drafts[c.dataset.id].open=e.target.open},true);
 $("dashBox").addEventListener("change",e=>{
   const c=card(e.target),f=e.target.dataset.f;if(!c||!f)return;
   const d=drafts[c.dataset.id];d.dirty=true;
   if(f==="all"){d.all=e.target.checked;renderAccounts(true)}
+  else if(f==="watch"){d.watch=e.target.checked;c.classList.add("dirty")}
   else if(f==="src"){const s=e.target.dataset.s,i=d.sources.indexOf(s);
-    if(e.target.checked&&i<0)d.sources.push(s);else if(!e.target.checked&&i>=0)d.sources.splice(i,1);c.classList.add("dirty")}});
+    if(e.target.checked&&i<0)d.sources.push(s);else if(!e.target.checked&&i>=0)d.sources.splice(i,1);c.classList.add("dirty");updCount(c)}});
 $("dashBox").onclick=async e=>{
   const b=e.target.closest("button");if(!b)return;
-  if(b.id==="fDashNew"){drafts["new"]={name:"",all:false,sources:[],dirty:true};renderAccounts(true);return}
+  if(b.id==="fDashNew"){drafts["new"]={name:"",all:false,watch:false,sources:[],dirty:true};renderAccounts(true);return}
   const c=card(b);if(!c)return;
   const id=c.dataset.id,d=drafts[id],act=b.dataset.da;
   try{
     if(act==="cancel"){delete drafts["new"];renderAccounts(true);return}
+    if(act==="pickall"||act==="pickclear"){
+      c.querySelectorAll(".srcs label:not([hidden]) input").forEach(i=>{const s=i.dataset.s,k=d.sources.indexOf(s);i.checked=act==="pickall";
+        if(act==="pickall"&&k<0)d.sources.push(s);else if(act==="pickclear"&&k>=0)d.sources.splice(k,1)});
+      d.dirty=true;c.classList.add("dirty");updCount(c);return}
     if(act==="save"){
-      const body={name:d.name,all:d.all,sources:d.all?[]:d.sources};
+      const body={name:d.name,all:d.all,watch:!!d.watch,sources:d.all?[]:d.sources};
       if(id==="new"){const r=await api("api/dashboards",body);delete drafts["new"];msg=`Dashboard "${d.name.trim()}" created.`;
         await refreshDashes();await selectDash(r.id)}
       else{await api("api/dashboards/update",Object.assign({id:Number(id)},body));d.dirty=false;msg="Dashboard saved.";
@@ -876,7 +1126,7 @@ $("cfg").onclick=async e=>{
 window.addEventListener("hashchange",()=>{fromHash();render()});
 document.addEventListener("visibilitychange",()=>{if(!document.hidden){auto?tick():loadRemote()}});
 $("auto").checked=auto;
-syncDrafts();fromHash();render();loadRemote();
+syncDrafts();fromHash();$("sort").value=sortBy;render();loadRemote();
 if(auto)autoT=setInterval(tick,AUTO_MS);
 </script></body></html>
 """

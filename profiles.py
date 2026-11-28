@@ -2,7 +2,9 @@
 
 * A user owns dashboards and has their own read / Important flags.
 * A dashboard is a named selection of sources. A dashboard with ``all_sources`` follows the
-  full source list, including sources added later.
+  full source list, including sources added later. A dashboard with ``watch_only`` shows only the
+  news that match the owner's watchlist.
+* Each user has a watchlist: keywords / names / tags whose news are highlighted (never notified).
 * The source list itself (feeds.yml + feeds.local.yml) is shared by everyone.
 
 Profiles are NOT a security boundary: they only separate who sees what. Anyone who can open the
@@ -11,6 +13,8 @@ server can switch to any profile, so keep it on your LAN / tailnet.
 All functions take an open sqlite3 connection and do not commit; the caller owns the transaction.
 """
 import sqlite3
+
+import intel
 
 MAX_NAME = 40
 MAX_USERS = 20
@@ -40,6 +44,10 @@ def ensure_schema(con):
         user_id INTEGER NOT NULL, url TEXT NOT NULL, PRIMARY KEY(user_id, url))""")
     con.execute("""CREATE TABLE IF NOT EXISTS user_important(
         user_id INTEGER NOT NULL, url TEXT NOT NULL, PRIMARY KEY(user_id, url))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS user_watch(
+        user_id INTEGER NOT NULL, term TEXT NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY(user_id, term))""")
+    if "watch_only" not in {r[1] for r in con.execute("PRAGMA table_info(dashboards)")}:
+        con.execute("ALTER TABLE dashboards ADD COLUMN watch_only INTEGER NOT NULL DEFAULT 0")
 
     first = con.execute("SELECT MIN(id) FROM users").fetchone()[0]
     if first is None:
@@ -122,7 +130,7 @@ def delete_user(con, uid):
     if con.execute("SELECT COUNT(*) FROM users").fetchone()[0] <= 1:
         raise ValueError("Cannot delete the last user")
     con.execute("DELETE FROM dashboard_sources WHERE dashboard_id IN (SELECT id FROM dashboards WHERE user_id = ?)", (uid,))
-    for table in ("dashboards", "user_read", "user_important"):
+    for table in ("dashboards", "user_read", "user_important", "user_watch"):
         con.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
     con.execute("DELETE FROM users WHERE id = ?", (uid,))
 
@@ -133,15 +141,22 @@ def _sources_of(con, did):
     return [r[0] for r in con.execute("SELECT source FROM dashboard_sources WHERE dashboard_id = ? ORDER BY source", (did,))]
 
 
+def _dash(con, row):
+    i, n, a, w = row
+    return {"id": i, "name": n, "all": bool(a), "watch": bool(w), "sources": _sources_of(con, i)}
+
+
 def list_dashboards(con, uid):
-    rows = con.execute("SELECT id, name, all_sources FROM dashboards WHERE user_id = ? ORDER BY id", (uid,)).fetchall()
-    return [{"id": i, "name": n, "all": bool(a), "sources": _sources_of(con, i)} for i, n, a in rows]
+    rows = con.execute("SELECT id, name, all_sources, watch_only FROM dashboards WHERE user_id = ? ORDER BY id",
+                       (uid,)).fetchall()
+    return [_dash(con, r) for r in rows]
 
 
 def get_dashboard(con, uid, did):
     """The dashboard, but only if it belongs to `uid`."""
-    row = con.execute("SELECT id, name, all_sources FROM dashboards WHERE id = ? AND user_id = ?", (did, uid)).fetchone()
-    return {"id": row[0], "name": row[1], "all": bool(row[2]), "sources": _sources_of(con, row[0])} if row else None
+    row = con.execute("SELECT id, name, all_sources, watch_only FROM dashboards WHERE id = ? AND user_id = ?",
+                      (did, uid)).fetchone()
+    return _dash(con, row) if row else None
 
 
 def _require_sources(all_sources, sources, known):
@@ -153,7 +168,7 @@ def _require_sources(all_sources, sources, known):
     return sources
 
 
-def create_dashboard(con, uid, name, all_sources, sources, known):
+def create_dashboard(con, uid, name, all_sources, sources, known, watch_only=False):
     name = clean_name(name, "Dashboard name")
     if not get_user(con, uid):
         raise NotFound("Unknown user")
@@ -161,21 +176,22 @@ def create_dashboard(con, uid, name, all_sources, sources, known):
         raise ValueError(f"At most {MAX_DASHBOARDS} dashboards per user")
     sources = _require_sources(all_sources, sources, known)
     try:
-        did = con.execute("INSERT INTO dashboards(user_id, name, all_sources) VALUES (?, ?, ?)",
-                          (uid, name, int(bool(all_sources)))).lastrowid
+        did = con.execute("INSERT INTO dashboards(user_id, name, all_sources, watch_only) VALUES (?, ?, ?, ?)",
+                          (uid, name, int(bool(all_sources)), int(bool(watch_only)))).lastrowid
     except sqlite3.IntegrityError:
         raise ValueError(f"You already have a dashboard named '{name}'")
     con.executemany("INSERT INTO dashboard_sources(dashboard_id, source) VALUES (?, ?)", [(did, s) for s in sources])
     return did
 
 
-def update_dashboard(con, uid, did, name, all_sources, sources, known):
+def update_dashboard(con, uid, did, name, all_sources, sources, known, watch_only=False):
     name = clean_name(name, "Dashboard name")
     if not get_dashboard(con, uid, did):
         raise NotFound("Unknown dashboard")
     sources = _require_sources(all_sources, sources, known)
     try:
-        con.execute("UPDATE dashboards SET name = ?, all_sources = ? WHERE id = ?", (name, int(bool(all_sources)), did))
+        con.execute("UPDATE dashboards SET name = ?, all_sources = ?, watch_only = ? WHERE id = ?",
+                    (name, int(bool(all_sources)), int(bool(watch_only)), did))
     except sqlite3.IntegrityError:
         raise ValueError(f"You already have a dashboard named '{name}'")
     con.execute("DELETE FROM dashboard_sources WHERE dashboard_id = ?", (did,))
@@ -191,25 +207,30 @@ def delete_dashboard(con, uid, did):
     con.execute("DELETE FROM dashboards WHERE id = ?", (did,))
 
 
-def source_filter(con, uid, did):
-    """None for a dashboard that shows every source, else the list of its sources."""
+def dashboard_view(con, uid, did):
+    """(sources or None for all, watch_only) of a dashboard of `uid`."""
     d = get_dashboard(con, uid, did)
     if not d:
         raise NotFound("Unknown dashboard")
-    return None if d["all"] else d["sources"]
+    return (None if d["all"] else d["sources"]), d["watch"]
 
 
-def unread_counts(con, uid, dashboards=None):
-    """{dashboard id: unread items among the newest LIST_LIMIT items the dashboard shows}."""
-    out = {}
-    for d in (dashboards if dashboards is not None else list_dashboards(con, uid)):
-        sources = None if d["all"] else d["sources"]
-        if sources is not None and not sources:
-            out[d["id"]] = 0
-            continue
-        where = "" if sources is None else f"WHERE source IN ({','.join('?' * len(sources))})"
-        out[d["id"]] = con.execute(
-            f"SELECT COUNT(*) FROM (SELECT url FROM items {where} ORDER BY published DESC LIMIT {LIST_LIMIT}) "
-            "WHERE url NOT IN (SELECT url FROM user_read WHERE user_id = ?)",
-            (list(sources) if sources is not None else []) + [uid]).fetchone()[0]
-    return out
+def source_filter(con, uid, did):
+    """None for a dashboard that shows every source, else the list of its sources."""
+    return dashboard_view(con, uid, did)[0]
+
+
+# ---------- watchlist ----------
+
+def get_watch(con, uid):
+    return [t for (t,) in con.execute("SELECT term FROM user_watch WHERE user_id = ? ORDER BY pos", (uid,))]
+
+
+def set_watch(con, uid, raw):
+    """Replace the watchlist. `raw` is 'a, b, c' or a list; returns the cleaned terms."""
+    if not get_user(con, uid):
+        raise NotFound("Unknown user")
+    terms = intel.clean_terms(raw)
+    con.execute("DELETE FROM user_watch WHERE user_id = ?", (uid,))
+    con.executemany("INSERT INTO user_watch(user_id, term, pos) VALUES (?, ?, ?)", [(uid, t, n) for n, t in enumerate(terms)])
+    return terms

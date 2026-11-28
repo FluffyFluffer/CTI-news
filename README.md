@@ -12,6 +12,10 @@ A self-hosted aggregator for cybersecurity news. It pulls articles from RSS feed
   - extracts CVE IDs from titles and summaries
   - flags CVEs present in the [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (red `KEV` tag)
   - keyword tagging: `ransomware`, `APT`, `vuln`, `breach`, `malware`, `phishing`, `AI`
+- **Importance score (0-100)** per story: CISA KEV, EPSS (exploitation probability), CVSS from NVD, "zero-day / exploited in the wild" wording, a named threat actor, ransomware, and how many sources cover the story. Hover the badge to see why. Sort by score or show the `🔥 Top 24h`.
+- **One card per story.** The same news from several outlets (similar headline or a shared CVE, within 3 days) is grouped into one card with "Also covered by: ...". Read / Important / counters work per story.
+- **Entities:** threat actors (with aliases: *Hidden Cobra* → *Lazarus*), malware, vendors and MITRE ATT&CK techniques are recognised from an editable dictionary (`entities.yml`). Click one to filter; a panel shows its 30-day timeline. A *Trending (7 days)* row lists the most mentioned ones.
+- **Watchlist (self-hosted):** comma-separated keywords per user (`Lazarus, Scattered Spider, php2shell, KEV`). Matching stories are highlighted and the terms marked, the `👁 Watched` chip filters them, and a dashboard can be set to show only watched news. No notifications of any kind.
 - **Deduplication** by canonical URL, 30-day history in SQLite.
 - **UI:** full-text search, combinable tag filters, dark mode, mobile-friendly.
 - **Read tracking:** `All` / `Not read` / `Read` tabs, per-item toggle, "mark all as read" for the current filter.
@@ -31,6 +35,8 @@ flowchart LR
     S2[Sitemaps] --> B
     S3[HTML scraping] --> B
     K[CISA KEV JSON] --> B
+    E[EPSS + NVD CVSS] --> B
+    Y[entities.yml] --> B
     B --> D[(SQLite news.db)]
     B --> H[public/index.html]
     H --> W[Browser]
@@ -39,7 +45,8 @@ flowchart LR
 ```
 
 - `cyber_dashboard.py` collects, deduplicates, enriches and renders a static page.
-- `profiles.py` holds the users and dashboards logic (SQLite tables and validation).
+- `intel.py` does the analysis: entity extraction, CVE scores, the importance score, story clustering and watchlist matching.
+- `profiles.py` holds the users, dashboards and watchlists (SQLite tables and validation).
 - `server.py` (optional, standard library only) serves that page, stores the per-user read and Important flags in the same SQLite file (so every device sees the same state) and runs the built-in scheduler that refreshes the news at the interval chosen in the Config tab.
 - Without `server.py` the page falls back to `localStorage` (per browser).
 
@@ -91,16 +98,37 @@ Every source also accepts `limit` (default 40) and `enabled: false`.
 
 Items without a publication date (scraping) use the time they were first seen. Sitemap mode fetches up to 15 pages per run to stay polite.
 
+## Scoring, stories and entities
+
+**Importance score** (capped at 100):
+
+| Signal | Points |
+|--------|--------|
+| a CVE in the CISA KEV catalog | +40 |
+| highest EPSS of its CVEs (probability of exploitation in the next 30 days) | up to +30 (EPSS × 30) |
+| CVSS base score from NVD | +15 for ≥ 9.0, +8 for ≥ 7.0 |
+| "zero-day", "exploited in the wild", "actively exploited", ... | +15 |
+| a known threat actor is named | +5 |
+| ransomware | +5 |
+| each additional source covering the story (max 3) | +7 |
+
+EPSS comes from the [FIRST.org API](https://www.first.org/epss/) (one batched request per update, refreshed daily) and CVSS from the [NVD API](https://nvd.nist.gov/developers/vulnerabilities). Without an API key NVD allows 5 requests per 30 seconds, so each update looks up at most 8 new CVEs (about 50 s in the background). With a free key (`NVD_API_KEY=...` in the service environment) it looks up 40. Scores are cached in `news.db`; set `CVE_ENRICH=0` to skip both lookups. Failures appear in the Config log as `CVE scores` and never stop an update.
+
+**Stories.** After every update the items of the last days are grouped: two articles from different sources, published within 3 days of each other, belong to the same story when their headlines are similar (TF-IDF cosine similarity; a threat actor or malware named in both lowers the bar) or when they mention the same CVE. Round-ups listing more than 3 CVEs do not glue stories together. The card shows the highest scored article and links to the others.
+
+**Entities** come from `entities.yml`: threat actors, malware and vendors (canonical name plus aliases) and ATT&CK techniques (an ID plus optional keyword patterns; explicit IDs such as `T1059.001` are always recognised). Matching is on whole words and case-insensitive. Edit the file to add names: changes apply on the next page load, no restart needed. Avoid ordinary words as names (`Play`, `Snake`); use a longer alias such as `Play ransomware`.
+
 ## Users and dashboards
 
-Self-hosted mode only. Open **Config** and use the **Users** and **Dashboards** boxes.
+Self-hosted mode only. Open **Config** and use the **Users**, **Watchlist** and **Dashboards** boxes.
 
 - **Users:** add, rename, delete (max 20). A new user gets one dashboard, `Everything`. Existing read / Important flags from older versions are moved to the first user, `Default`, on the first start.
-- **Dashboards:** `+ New dashboard`, give it a name and pick the sources it should show from a dropdown (with a filter box and *Select shown* / *Clear shown*, so long source lists stay manageable), or choose *All sources* (it then also follows sources you add later). Nothing is saved until you press **Save**. Max 30 per user, at least one must remain.
+- **Dashboards:** `+ New dashboard`, give it a name and pick the sources it should show from a dropdown (with a filter box and *Select shown* / *Clear shown*, so long source lists stay manageable), or choose *All sources* (it then also follows sources you add later). Tick *Only news matching my watchlist* for a watch dashboard. Nothing is saved until you press **Save**. Max 30 per user, at least one must remain.
+- **Watchlist:** comma-separated keywords, names, CVE ids or tags (up to 100 terms). A term matches whole words in the headline, the summary, the tags, the CVE ids and the recognised entities, so `Lazarus` also catches an article about *Hidden Cobra*. Matching stories are highlighted in every dashboard. *Create a "Watched" dashboard* sets up a dashboard with all sources and the watch option; it searches the whole 30-day history, not only the newest 400 items. Nothing is ever sent or notified.
 - The header shows a 👤 menu once there is more than one user, and pills with unread counts once you have more than one dashboard. The last user and dashboard are remembered per browser.
 - Tags, search, tabs and "mark all as read" apply to the current dashboard. Important items older than 30 days are kept and shown in every dashboard that includes their source.
 
-Profiles are **not** a security boundary: anyone who can open the server can switch to any profile (the browser sends it as the `X-User` header). They separate who sees what, nothing more. The static GitHub Pages build has no users or dashboards.
+Profiles are **not** a security boundary: anyone who can open the server can switch to any profile (the browser sends it as the `X-User` header). They separate who sees what, nothing more. The static GitHub Pages build has no users, dashboards or watchlists (scores, stories and entities work there too).
 
 ## Config tab
 
@@ -164,7 +192,9 @@ Then open `http://<tailscale-ip>:8080` (or `http://<pi-name>:8080` with MagicDNS
 
 ```
 cyber_dashboard.py     collect -> enrich -> store -> render (also the CLI)
-profiles.py            users and dashboards (SQLite tables, validation, migration)
+intel.py               entities, CVE scores (EPSS/CVSS), importance score, story clustering, watchlist matching
+entities.yml           threat actors, malware, vendors and ATT&CK techniques to recognise (edit freely)
+profiles.py            users, dashboards and watchlists (SQLite tables, validation, migration)
 server.py              static file + read/important state + source and schedule API + scheduler (stdlib only)
 feeds.yml              default sources (tracked in git)
 feeds.local.yml        sources added/overridden in the UI (git-ignored, created on demand)
@@ -192,11 +222,13 @@ All POST endpoints require `Content-Type: application/json`, which forces a CORS
 | POST   | `/api/sources/toggle`   | `{"name": "...", "enabled": true\|false}`     | enable / disable                   |
 | POST   | `/api/sources/remove`   | `{"name": "..."}`                             | remove a UI-added source           |
 | POST   | `/api/update`           | `{}` or `{"source": "..."}`                   | start an update in the background  |
-| GET    | `/api/items[?dashboard=ID]` (user for `dashboard`) |                | items, tags and `updated` (used by auto-refresh); with `dashboard` only that dashboard's sources |
+| GET    | `/api/items[?dashboard=ID]` (user for `dashboard`) |                | items (with `score`, `why`, `ents`, `cl` = story id, `epss`, `cvss`), tags and `updated`; with `dashboard` only what that dashboard shows |
 | GET    | `/api/users`            |                                               | `{users: [{id, name}]}`            |
 | POST   | `/api/users`, `/api/users/rename`, `/api/users/delete` | `{name}` / `{id, name}` / `{id}` | manage users |
-| GET    | `/api/dashboards` (user) |                                              | the user's dashboards with `unread` counts |
-| POST   | `/api/dashboards`, `/api/dashboards/update`, `/api/dashboards/delete` (user) | `{name, all, sources}` / `{id, name, all, sources}` / `{id}` | manage dashboards |
+| GET    | `/api/dashboards` (user) |                                              | the user's dashboards with `unread` stories |
+| POST   | `/api/dashboards`, `/api/dashboards/update`, `/api/dashboards/delete` (user) | `{name, all, sources, watch}` / `{id, name, all, sources, watch}` / `{id}` | manage dashboards (`watch`: only watchlist matches) |
+| GET    | `/api/watch` (user)     |                                               | `{"terms": [...]}`                 |
+| POST   | `/api/watch` (user)     | `{"terms": "Lazarus, php2shell"}` or a list   | replace the watchlist              |
 | POST   | `/api/settings`         | `{"refresh_minutes": 15}`                     | scheduler interval: `0` (manual only) or 10-1440 |
 
 ## Security notes
@@ -211,13 +243,12 @@ The server has **no authentication**. It is meant for your LAN and your Tailscal
 
 ## Roadmap
 
-- importance scoring (KEV, EPSS, ransomware mentions, number of sources covering a story)
-- clustering duplicate stories from different outlets into a single card
-- MITRE ATT&CK technique and threat-actor extraction
+- weekly digest and statistics page
 - optional LLM summaries
 - tests for collectors with recorded fixtures
 
 ## Notes
 
 - Respect each site's terms and `robots.txt`; the scraper and sitemap modes are meant for light, personal use.
+- EPSS data: FIRST.org, used under its terms. CVSS data: this product uses data from the NVD API but is not endorsed or certified by the NVD.
 - Headlines and summaries belong to their publishers. The dashboard stores short excerpts and always links to the original article.
